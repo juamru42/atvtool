@@ -268,6 +268,7 @@ jobs:
           cat > app/src/main/java/com/tvcontrol/AppsScreen.kt <<'TVEOF'
           package com.tvcontrol
 
+          import android.widget.Toast
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.compose.foundation.layout.*
@@ -299,6 +300,7 @@ jobs:
               var permsFor by remember { mutableStateOf<String?>(null) }
               var perms by remember { mutableStateOf(listOf<PermItem>()) }
               var pendingApk by remember { mutableStateOf<String?>(null) }
+              var installResult by remember { mutableStateOf<String?>(null) }
 
               fun load() = scope.launch {
                   try {
@@ -333,11 +335,37 @@ jobs:
               val installPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
                   if (uris.isEmpty()) return@rememberLauncherForActivityResult
                   scope.launch {
+                      val okList = mutableListOf<String>()
+                      val failList = mutableListOf<String>()
                       uris.forEachIndexed { i, u ->
-                          msg = "Instalando ${i + 1}/${uris.size}…"
-                          msg = try { Adb.install(copyUriToCache(ctx, u)); "Instalado (${i + 1}/${uris.size})" }
-                          catch (e: Throwable) { "Error al instalar: ${e.message}" }
+                          val name = displayName(ctx.contentResolver, u)
+                          msg = "Instalando ${i + 1}/${uris.size}: $name…"
+                          try {
+                              val f = copyUriToCache(ctx, u)
+                              // nombre de paquete del APK, para comprobar después que la TV realmente lo tiene
+                              val pkg: String? = runCatching {
+                                  @Suppress("DEPRECATION")
+                                  ctx.packageManager.getPackageArchiveInfo(f.absolutePath, 0)?.packageName
+                              }.getOrNull()
+                              Adb.install(f)
+                              val enTv = pkg == null || Adb.shell("pm path ${Adb.q(pkg)}").contains("package:")
+                              if (enTv) okList += name else failList += "$name: terminó pero no aparece instalada en la TV"
+                          } catch (e: Throwable) {
+                              failList += "$name: ${e.message ?: "error desconocido"}"
+                          }
                       }
+                      val txt = buildString {
+                          if (okList.isNotEmpty()) append("✅ Instalada${if (okList.size > 1) "s" else ""} en la TV:\n" + okList.joinToString("\n") { "• $it" })
+                          if (okList.isNotEmpty() && failList.isNotEmpty()) append("\n\n")
+                          if (failList.isNotEmpty()) append("❌ No se instaló:\n" + failList.joinToString("\n") { "• $it" })
+                      }
+                      msg = if (failList.isEmpty()) "✅ Instalado correctamente (${okList.size})" else "❌ Hubo errores al instalar"
+                      installResult = txt
+                      Toast.makeText(
+                          ctx,
+                          if (failList.isEmpty()) "✅ App instalada en la TV" else "❌ Falló la instalación",
+                          Toast.LENGTH_LONG
+                      ).show()
                       load()
                   }
               }
@@ -381,6 +409,15 @@ jobs:
                           HorizontalDivider()
                       }
                   }
+              }
+
+              installResult?.let { t ->
+                  AlertDialog(
+                      onDismissRequest = { installResult = null },
+                      confirmButton = { TextButton(onClick = { installResult = null }) { Text("Aceptar") } },
+                      title = { Text("Resultado de la instalación") },
+                      text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(t) } }
+                  )
               }
 
               selected?.let { a ->
