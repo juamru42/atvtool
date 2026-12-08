@@ -97,6 +97,7 @@ jobs:
 
               <application
                   android:allowBackup="false"
+                  android:usesCleartextTraffic="true"
                   android:icon="@mipmap/ic_launcher"
                   android:banner="@drawable/banner"
                   android:label="TV Control"
@@ -296,6 +297,7 @@ jobs:
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
           import kotlinx.coroutines.launch
 
           data class AppItem(val pkg: String, val disabled: Boolean)
@@ -389,9 +391,19 @@ jobs:
                   OutlinedTextField(filter, { filter = it }, label = { Text("Buscar") },
                       singleLine = true, modifier = Modifier.fillMaxWidth())
                   if (msg.isNotEmpty()) Text(msg, style = MaterialTheme.typography.bodySmall)
+                  Text("Tocá para abrir · mantené apretado para más opciones", fontSize = 11.sp,
+                      color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
                   LazyColumn(Modifier.fillMaxSize()) {
                       items(apps.filter { it.pkg.contains(filter, true) }, key = { it.pkg }) { a ->
-                          AppRow(a.pkg, a.disabled) { selected = a }
+                          AppRow(a.pkg, a.disabled, onLongClick = { selected = a }) {
+                              // un toque abre la app directo; mantener apretado muestra las demás opciones
+                              scope.launch {
+                                  msg = try {
+                                      Adb.shell("monkey -p ${a.pkg} -c android.intent.category.LEANBACK_LAUNCHER 1 2>/dev/null || monkey -p ${a.pkg} -c android.intent.category.LAUNCHER 1")
+                                      ""
+                                  } catch (e: Throwable) { "Error: ${e.message}" }
+                              }
+                          }
                           HorizontalDivider()
                       }
                   }
@@ -716,6 +728,7 @@ jobs:
           import android.content.Intent
           import androidx.compose.foundation.background
           import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
@@ -766,6 +779,13 @@ jobs:
                           ContextCompat.startForegroundService(
                               ctx, Intent(ctx, ConnService::class.java).putExtra("host", h)
                           )
+                          // deja el puntero instalado y activo en la TV, así la pestaña Mouse abre lista
+                          kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                              try {
+                                  PointerSetup.open(ctx, h) { }.close()
+                              } catch (e: Throwable) {
+                              }
+                          }
                       } catch (e: Throwable) {
                           error = "No se pudo conectar a $h: ${e.message}. ¿Está activada la depuración por red en la TV?"
                       }
@@ -783,7 +803,7 @@ jobs:
                   progress = 0f
                   devices = emptyList()
                   error = ""
-                  val sc = Scanner()
+                  val sc = Scanner(ctx)
                   scope.launch {
                       val ticker = launch {
                           while (true) {
@@ -800,7 +820,10 @@ jobs:
                           error = "Error al buscar: ${e.message}"
                       }
                       ticker.cancel()
-                      devices = sc.snapshot(myIp)
+                      val found = sc.snapshot(myIp)
+                      Net.saveNames(ctx, found.filter { it.name != null }.associate { it.ip to it.name!! })
+                      val known = Net.loadNames(ctx)
+                      devices = found.map { if (it.name == null) it.copy(name = known[it.ip]) else it }
                       progress = 1f
                       scanning = false
                   }
@@ -808,7 +831,7 @@ jobs:
 
               LaunchedEffect(Unit) { scan() }
 
-              val sorted = devices.sortedWith(
+              val sorted = devices.filter { !it.me && (it.name != null || 5555 in it.ports) }.sortedWith(
                   compareBy<Dev>(
                       {
                           when {
@@ -822,100 +845,51 @@ jobs:
                   )
               )
 
-              Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                  // Cabecera con degradado
-                  Box(
-                      Modifier
-                          .fillMaxWidth()
-                          .background(
-                              Brush.linearGradient(listOf(Color(0xFF1D4ED8), Color(0xFF7C3AED))),
-                              RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)
-                          )
-                          .padding(horizontal = 20.dp, vertical = 22.dp)
-                  ) {
-                      Column {
-                          Text("📺 TV Control", style = MaterialTheme.typography.headlineMedium,
-                              color = Color.White, fontWeight = FontWeight.Bold)
-                          Text("Controlá tus Android TV desde el teléfono", color = Color.White.copy(alpha = 0.85f))
-                          Spacer(Modifier.height(10.dp))
-                          Text(
-                              if (myIp != null) "📶 Tu teléfono: $myIp   ·   Red $prefix.x" else "📶 Sin conexión wifi",
-                              color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp
-                          )
-                      }
+              Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("📺 TV Control", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                          fontWeight = FontWeight.Bold)
+                      Btn3D(if (scanning) "Buscando…" else "🔍 Buscar", { scan() }, enabled = !scanning, small = true)
                   }
-
-                  Column(Modifier.weight(1f).padding(horizontal = 16.dp, vertical = 12.dp)) {
-                      if (lastHost.isNotBlank()) {
-                          Btn3D(
-                              "⭐ Reconectar a $lastHost",
-                              { connect(lastHost, prefs.getString("port", "5555")?.toIntOrNull() ?: 5555) },
-                              Modifier.fillMaxWidth(), color = TvPurple, enabled = busyHost == null, wide = true
-                          )
-                          Spacer(Modifier.height(4.dp))
-                      }
-                      Row(verticalAlignment = Alignment.CenterVertically) {
-                          Column(Modifier.weight(1f)) {
-                              Text("Dispositivos en la red", style = MaterialTheme.typography.titleMedium,
-                                  fontWeight = FontWeight.Bold)
-                              Text(
-                                  if (scanning) "Buscando… ${devices.size} encontrados" else "${devices.size} encontrados",
-                                  style = MaterialTheme.typography.bodySmall,
-                                  color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                              )
-                          }
-                          Btn3D(if (scanning) "Buscando…" else "🔍 Buscar", { scan() }, enabled = !scanning, small = true)
-                      }
-                      if (scanning) {
-                          LinearProgressIndicator(
-                              progress = { progress },
-                              modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
-                          )
-                      }
-                      if (error.isNotEmpty()) {
-                          Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                      }
-                      LazyColumn(
-                          Modifier.weight(1f).fillMaxWidth().padding(top = 6.dp),
-                          verticalArrangement = Arrangement.spacedBy(10.dp)
-                      ) {
-                          items(sorted, key = { it.ip }) { d ->
-                              DeviceCard(d, isLast = d.ip == lastHost, busy = busyHost == d.ip, enabled = busyHost == null) {
-                                  connect(d.ip, 5555)
-                              }
-                          }
-                          if (!scanning && sorted.isEmpty()) {
-                              item {
-                                  Text(
-                                      "No se encontró ningún aparato. Revisá que el teléfono y la TV estén en la misma wifi y tocá Buscar.",
-                                      style = MaterialTheme.typography.bodySmall
-                                  )
-                              }
-                          }
-                      }
-                  }
-
-                  // Conexión manual
-                  Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
-                      Btn3D(
-                          if (showManual) "▾ Ocultar conexión manual" else "✏ Conectar manualmente",
-                          { showManual = !showManual }, color = TvSlate, small = true
+                  if (scanning) {
+                      LinearProgressIndicator(
+                          progress = { progress },
+                          modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
                       )
-                      if (showManual) {
-                          Panel {
-                              OutlinedTextField(host, { host = it }, label = { Text("IP de la TV") },
-                                  singleLine = true, modifier = Modifier.fillMaxWidth())
-                              Spacer(Modifier.height(6.dp))
-                              OutlinedTextField(port, { port = it }, label = { Text("Puerto") },
-                                  singleLine = true, modifier = Modifier.fillMaxWidth())
-                              Spacer(Modifier.height(10.dp))
-                              Btn3D(
-                                  if (busyHost != null) "Conectando… (aceptá el aviso en la TV)" else "Conectar",
-                                  { connect(host.trim(), port.trim().toIntOrNull() ?: 5555) },
-                                  Modifier.fillMaxWidth(), color = TvGreen,
-                                  enabled = busyHost == null && host.isNotBlank(), wide = true
+                  }
+                  if (error.isNotEmpty()) {
+                      Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                  }
+                  LazyColumn(
+                      Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp),
+                      verticalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      items(sorted, key = { it.ip }) { d ->
+                          DeviceCard(d, isLast = d.ip == lastHost, busy = busyHost == d.ip, enabled = busyHost == null) {
+                              connect(d.ip, 5555)
+                          }
+                      }
+                      if (!scanning && sorted.isEmpty()) {
+                          item {
+                              Text(
+                                  "No se encontró ningún aparato. Revisá que el teléfono y la TV estén en la misma wifi y tocá Buscar.",
+                                  style = MaterialTheme.typography.bodySmall
                               )
                           }
+                      }
+                  }
+                  TextButton(onClick = { showManual = !showManual }) {
+                      Text(if (showManual) "Ocultar" else "Conectar por IP", fontSize = 12.sp)
+                  }
+                  if (showManual) {
+                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          OutlinedTextField(host, { host = it }, label = { Text("IP de la TV") },
+                              singleLine = true, modifier = Modifier.weight(1f))
+                          Btn3D(
+                              if (busyHost != null) "…" else "Conectar",
+                              { connect(host.trim(), 5555) },
+                              color = TvGreen, enabled = busyHost == null && host.isNotBlank(), small = true
+                          )
                       }
                   }
               }
@@ -930,6 +904,8 @@ jobs:
               Row(
                   Modifier
                       .fillMaxWidth()
+                      .tvFocus()
+                      .clickable(enabled = enabled) { onConnect() }
                       .background(TvSurface, shape)
                       .border(1.dp, if (adb) TvGreen.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.08f), shape)
                       .padding(12.dp),
@@ -986,7 +962,8 @@ jobs:
           import android.graphics.BitmapFactory
           import androidx.compose.foundation.Image
           import androidx.compose.foundation.background
-          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.ExperimentalFoundationApi
+          import androidx.compose.foundation.combinedClickable
           import androidx.compose.foundation.layout.Box
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
@@ -1089,8 +1066,9 @@ jobs:
               }
           }
 
+          @OptIn(ExperimentalFoundationApi::class)
           @Composable
-          fun AppRow(pkg: String, disabled: Boolean, onClick: () -> Unit) {
+          fun AppRow(pkg: String, disabled: Boolean, onLongClick: () -> Unit = {}, onClick: () -> Unit) {
               val ctx = LocalContext.current
               val meta by produceState<Meta?>(null, pkg) {
                   value = try {
@@ -1103,7 +1081,7 @@ jobs:
               }
               val m = meta
               Row(
-                  Modifier.fillMaxWidth().tvFocus().clickable(onClick = onClick).padding(vertical = 8.dp),
+                  Modifier.fillMaxWidth().tvFocus().combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(vertical = 8.dp),
                   verticalAlignment = Alignment.CenterVertically
               ) {
                   if (m != null) {
@@ -2386,10 +2364,18 @@ jobs:
           import kotlinx.coroutines.coroutineScope
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.withTimeoutOrNull
+          import android.content.Context
+          import android.net.nsd.NsdManager
+          import android.net.nsd.NsdServiceInfo
           import java.net.ConnectException
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.LinkedBlockingQueue
+          import java.util.concurrent.TimeUnit
           import java.net.Inet4Address
           import java.net.InetAddress
+          import java.net.HttpURLConnection
           import java.net.InetSocketAddress
+          import java.net.URL
           import java.net.NetworkInterface
           import java.net.Socket
           import java.util.Collections
@@ -2426,6 +2412,96 @@ jobs:
                       }
                   }
                   return best
+              }
+
+              /** Las TV y boxes con Chromecast integrado dicen su nombre por HTTP (ej. "FlowBox", "F1"). */
+              fun castName(ip: String): String? = try {
+                  val c = URL("http://$ip:8008/setup/eureka_info?params=name").openConnection() as HttpURLConnection
+                  c.connectTimeout = 1200
+                  c.readTimeout = 1200
+                  val text = c.inputStream.bufferedReader().use { it.readText() }
+                  c.disconnect()
+                  Regex("\"name\"\\s*:\\s*\"([^\"]*)\"").find(text)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+              } catch (e: Exception) {
+                  null
+              }
+
+              /** Nombres de aparatos ya vistos (ip -> nombre), guardados en las preferencias. */
+              fun loadNames(ctx: android.content.Context): Map<String, String> =
+                  (ctx.getSharedPreferences("tv", 0).getString("names", "") ?: "").lines().mapNotNull {
+                      val i = it.indexOf('=')
+                      if (i > 0) it.substring(0, i) to it.substring(i + 1) else null
+                  }.toMap()
+
+              fun saveNames(ctx: android.content.Context, add: Map<String, String>) {
+                  val m = loadNames(ctx).toMutableMap()
+                  var changed = false
+                  for ((ip, n) in add) {
+                      val c = n.trim().replace('\n', ' ')
+                      if (c.isNotEmpty() && m[ip] != c) {
+                          m[ip] = c
+                          changed = true
+                      }
+                  }
+                  if (changed) {
+                      ctx.getSharedPreferences("tv", 0).edit()
+                          .putString("names", m.entries.joinToString("\n") { it.key + "=" + it.value }).apply()
+                  }
+              }
+
+              /**
+               * Descubre por mDNS los aparatos Cast (Android TV, Chromecast, boxes) y devuelve ip -> nombre amigable
+               * (el que se ve en la lista de Cast, ej. "FlowBox"). Bloquea unos segundos.
+               */
+              fun mdnsNames(ctx: Context, ms: Long): Map<String, String> {
+                  val out = ConcurrentHashMap<String, String>()
+                  val nsd = try {
+                      ctx.applicationContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+                  } catch (e: Exception) {
+                      return out
+                  }
+                  val queue = LinkedBlockingQueue<NsdServiceInfo>()
+                  val listener = object : NsdManager.DiscoveryListener {
+                      override fun onDiscoveryStarted(serviceType: String) {}
+                      override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                          queue.add(serviceInfo)
+                      }
+                      override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+                      override fun onDiscoveryStopped(serviceType: String) {}
+                      override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                      override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                  }
+                  try {
+                      nsd.discoverServices("_googlecast._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
+                  } catch (e: Exception) {
+                      return out
+                  }
+                  val end = System.currentTimeMillis() + ms
+                  while (System.currentTimeMillis() < end) {
+                      val s = queue.poll(300, TimeUnit.MILLISECONDS) ?: continue
+                      val latch = CountDownLatch(1)
+                      try {
+                          nsd.resolveService(s, object : NsdManager.ResolveListener {
+                              override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                                  latch.countDown()
+                              }
+                              override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                                  val ip = serviceInfo.host?.hostAddress
+                                  val fn = serviceInfo.attributes?.get("fn")?.let { String(it) }
+                                  val name = if (!fn.isNullOrBlank()) fn else serviceInfo.serviceName
+                                  if (ip != null && !name.isNullOrBlank()) out[ip] = name
+                                  latch.countDown()
+                              }
+                          })
+                          latch.await(1500, TimeUnit.MILLISECONDS)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  try {
+                      nsd.stopServiceDiscovery(listener)
+                  } catch (e: Exception) {
+                  }
+                  return out
               }
 
               fun ipKey(ip: String): Int = ip.substringAfterLast('.').toIntOrNull() ?: 0
@@ -2474,7 +2550,7 @@ jobs:
            * a varios puertos de cada IP del /24. Un equipo que acepta la conexión, o que la
            * rechaza (puerto cerrado), está encendido y conectado.
            */
-          class Scanner {
+          class Scanner(private val ctx: Context) {
               private val ports = ConcurrentHashMap<String, MutableSet<Int>>()
               private val alive = ConcurrentHashMap.newKeySet<String>()
               private val names = ConcurrentHashMap<String, String>()
@@ -2512,7 +2588,14 @@ jobs:
                   val disp = pool.asCoroutineDispatcher()
                   try {
                       total = 254 * Net.PORTS.size
+                      val mdns = ConcurrentHashMap<String, String>()
                       coroutineScope {
+                          launch(disp) {
+                              try {
+                                  mdns.putAll(Net.mdnsNames(ctx, 5000L))
+                              } catch (e: Exception) {
+                              }
+                          }
                           for (n in 1..254) {
                               for (p in Net.PORTS) {
                                   launch(disp) {
@@ -2522,10 +2605,20 @@ jobs:
                               }
                           }
                       }
-                      // nombres de los equipos encontrados (si el router los informa)
+                      // nombres de los equipos encontrados: primero el de Cast (mDNS), después HTTP, después el del router
+                      for ((ip, n) in mdns) {
+                          alive.add(ip)
+                          names[ip] = n
+                      }
                       coroutineScope {
                           for (ip in alive.toList()) {
+                              if (names.containsKey(ip)) continue
                               launch(disp) {
+                                  val cn = Net.castName(ip)
+                                  if (cn != null) {
+                                      names[ip] = cn
+                                      return@launch
+                                  }
                                   val n = withTimeoutOrNull(1500L) {
                                       async(disp) {
                                           try {
